@@ -8,7 +8,7 @@ from ..deps import get_current_user, load_community, load_share
 from .. import models as m
 from .. import services as svc
 from .. import schemas as sc
-from ..serializers import reply_out, report_out
+from ..serializers import reply_out, reply_tree_out, report_out, user_out
 
 router = APIRouter()
 
@@ -22,10 +22,8 @@ def list_replies(share_id: int, db: Session = Depends(get_db),
         svc.require_view(db, community, user)
     except svc.DomainError as e:
         raise HTTPException(status_code=e.status, detail=e.message)
-    rows = db.scalars(select(m.Reply).where(
-        m.Reply.share_id == share_id
-    ).order_by(m.Reply.id)).all()
-    return [reply_out(db, r, user) for r in rows]
+    # 服务端按当前读者的个人屏蔽/资格/治理状态输出投影树（含父边与占位节点）
+    return reply_tree_out(db, share, user)
 
 
 @router.post("/shares/{share_id}/replies")
@@ -36,6 +34,22 @@ def create_reply(share_id: int, payload: sc.ReplyIn,
     try:
         r = svc.create_reply(db, user, share, payload.body,
                              svc.current_day(db), payload.source_reply_id)
+        db.commit()
+    except svc.DomainError as e:
+        raise HTTPException(status_code=e.status, detail=e.message)
+    return reply_out(db, r, user)
+
+
+@router.post("/replies/{reply_id}/edit")
+def edit_reply(reply_id: int, payload: sc.ReplyEditIn,
+               db: Session = Depends(get_db),
+               user: m.User = Depends(get_current_user)):
+    r = db.get(m.Reply, reply_id)
+    if r is None:
+        raise HTTPException(status_code=404, detail="回复不存在")
+    try:
+        svc.edit_reply(db, user, r, payload.body, svc.current_day(db),
+                       payload.source_reply_id)
         db.commit()
     except svc.DomainError as e:
         raise HTTPException(status_code=e.status, detail=e.message)
@@ -96,8 +110,17 @@ def list_reports(community_id: int, db: Session = Depends(get_db),
     rows = db.scalars(select(m.Report).where(
         m.Report.community_id == community_id
     ).order_by(m.Report.id.desc())).all()
-    # 举报原因与举报人只给本区必要版务
-    return [report_out(db, rp, include_identity=True) for rp in rows]
+    # 举报原因与举报人只给本区必要版务；附被举报对象的岗位原文视图，
+    # 版务即使个人屏蔽了作者也必须能看到必要原文、办结未办举报
+    out = []
+    for rp in rows:
+        d = report_out(db, rp, include_identity=True)
+        tv = svc.report_target_view(db, rp)
+        if tv is not None and tv.get("author_id"):
+            tv["author"] = user_out(db.get(m.User, tv["author_id"]))
+        d["target_view"] = tv
+        out.append(d)
+    return out
 
 
 @router.post("/reports/{report_id}/resolve")

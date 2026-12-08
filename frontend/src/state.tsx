@@ -98,6 +98,7 @@ export type Route =
   | { name: 'communities' }
   | { name: 'community'; id: number; tab?: string }
   | { name: 'share'; id: number }
+  | { name: 'blocks' }
   | { name: 'my-posts' }
   | { name: 'search' }
   | { name: 'notifications' }
@@ -111,6 +112,62 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   const [route, setRoute] = useState<Route>({ name: 'communities' })
   const go = useCallback((r: Route) => { setRoute(r); window.scrollTo(0, 0) }, [])
   return <RouterCtx.Provider value={{ route, go }}>{children}</RouterCtx.Provider>
+}
+
+// ---------- 个人屏蔽名单（当前成员私人边界，跨页面共享；服务端投影为准） ----------
+interface BlocksState {
+  blockedIds: Set<number>
+  loaded: boolean
+  isBlocked: (userId: number | null | undefined) => boolean
+  refresh: () => Promise<void>
+  block: (userId: number) => Promise<void>
+  unblock: (userId: number) => Promise<void>
+}
+const BlocksCtx = createContext<BlocksState | null>(null)
+export const useBlocks = () => useContext(BlocksCtx) as BlocksState
+
+export function BlocksProvider({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth()
+  const [blockedIds, setBlockedIds] = useState<Set<number>>(new Set())
+  const [loaded, setLoaded] = useState(false)
+
+  const refresh = useCallback(async () => {
+    if (!getToken()) { setBlockedIds(new Set()); setLoaded(false); return }
+    try {
+      const d = await endpoints.blocks()
+      setBlockedIds(new Set(d.blocks.map((b) => b.blocked_user.id)))
+    } catch {
+      /* 加载失败时不臆造名单；各页面仍以服务端投影为准 */
+    } finally {
+      setLoaded(true)
+    }
+  }, [])
+
+  useEffect(() => { void refresh() }, [user?.id, refresh])
+
+  const block = useCallback(async (userId: number) => {
+    await endpoints.blockUser(userId)
+    setBlockedIds((s) => new Set(s).add(userId))
+  }, [])
+
+  const unblock = useCallback(async (userId: number) => {
+    await endpoints.unblockUser(userId)
+    setBlockedIds((s) => {
+      const n = new Set(s)
+      n.delete(userId)
+      return n
+    })
+  }, [])
+
+  return (
+    <BlocksCtx.Provider value={{
+      blockedIds, loaded,
+      isBlocked: (id) => (id != null && blockedIds.has(id)),
+      refresh, block, unblock,
+    }}>
+      {children}
+    </BlocksCtx.Provider>
+  )
 }
 
 export function statusBadge(status: string): { text: string; cls: string } {

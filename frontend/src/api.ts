@@ -2,6 +2,7 @@
 import type {
   Community, MemberRow, PostDetail, ShareView, Reply, ReviewItem, Report,
   Notification, SearchHit, AuditEvent, ReadEvent, User,
+  BlockList, UnreadSummary,
 } from './types'
 
 const TOKEN_KEY = 'cs_token'
@@ -90,9 +91,18 @@ export const endpoints = {
   replies: (id: number) => api.get<Reply[]>(`/api/shares/${id}/replies`),
   createReply: (id: number, body: string, source_reply_id?: number) =>
     api.post<Reply>(`/api/shares/${id}/replies`, { body, source_reply_id }),
+  editReply: (id: number, body: string, source_reply_id?: number) =>
+    api.post<Reply>(`/api/replies/${id}/edit`, { body, source_reply_id }),
   withdrawReply: (id: number) => api.post<Reply>(`/api/replies/${id}/withdraw`),
   modRemoveReply: (id: number, reason: string) =>
     api.post<Reply>(`/api/replies/${id}/moderator-remove`, { reason }),
+
+  blocks: () => api.get<BlockList>('/api/blocks'),
+  blockUser: (userId: number) => api.post<{ id: number; created_day: number; blocked_user: User }>(
+    `/api/blocks/${userId}`, {}),
+  unblockUser: (userId: number) =>
+    api.post<{ ok: boolean; blocked_user_id: number }>(`/api/blocks/${userId}/unblock`, {}),
+  unreadSummary: () => api.get<UnreadSummary>('/api/notifications/unread-summary'),
 
   reviewDecision: (id: number, approve: boolean, reason?: string) =>
     api.post<ReviewItem>(`/api/review-items/${id}/decision`, { approve, reason }),

@@ -89,8 +89,39 @@ class ReplyIn(BaseModel):
     source_reply_id: int | None = None
 
 
+class ReplyEditIn(BaseModel):
+    """作者编辑本人回复；可同时改挂引用来源（引用快照在改挂时重新冻结）。"""
+    body: str = Field(min_length=1)
+    source_reply_id: int | None = None
+
+
+class BlockListOut(BaseModel):
+    projection_contract: str
+    blocks: list["BlockOut"]
+
+
+class BlockOut(BaseModel):
+    id: int
+    blocked_user: "UserOut"
+    created_day: int
+
+
+class UnreadSummaryOut(BaseModel):
+    unread_total: int
+    unread_visible: int
+    unread_hidden_blocked: int
+    unread_hidden_access: int
+    unread_hidden_gone: int
+    projection_contract: str
+    reason: str | None = None
+
+
 class ReplyRemoveIn(BaseModel):
     reason: str = Field(min_length=2)
+
+
+class BlockUserIn(BaseModel):
+    user_id: int
 
 
 class ReportIn(BaseModel):
@@ -114,3 +145,4 @@ class DayAdvanceIn(BaseModel):
 
 
 TokenOut.model_rebuild()
+BlockListOut.model_rebuild()

@@ -5,15 +5,17 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
-from .database import Base, engine
-from .routers import communities, posts, moderation, misc
+from .database import Base, engine, run_light_migrations
+from .routers import communities, posts, moderation, misc, blocks
 
 Base.metadata.create_all(bind=engine)
+run_light_migrations()
 
 app = FastAPI(
     title="兴趣社区讨论与跨社区分享 API",
-    version="1.0.0",
-    description="共享稿成稿关系：一份作者正文、逐区审批、分区讨论与严格跨区隔离。",
+    version="1.1.0",
+    description="共享稿成稿关系：一份作者正文、逐区审批、分区讨论与严格跨区隔离；"
+                "v1.1 增加个人屏蔽与无正文占位阅读投影（树/搜索/引用/提醒/未读一致）。",
 )
 
 app.add_middleware(
@@ -27,6 +29,7 @@ app.include_router(communities.router, prefix="/api", tags=["社区与成员"])
 app.include_router(posts.router, prefix="/api", tags=["共享稿与审核"])
 app.include_router(moderation.router, prefix="/api", tags=["回复与举报"])
 app.include_router(misc.router, prefix="/api", tags=["搜索/通知/审计"])
+app.include_router(blocks.router, prefix="/api", tags=["个人屏蔽与阅读投影"])
 
 
 @app.exception_handler(Exception)

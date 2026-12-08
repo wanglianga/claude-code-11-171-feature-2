@@ -20,9 +20,10 @@ export default function SearchPage() {
 
   return (
     <div className="panel">
-      <h2>全文搜索（严格按成员资格分区）</h2>
+      <h2>全文搜索（严格按成员资格分区 + 个人屏蔽投影）</h2>
       <div className="notice info">
         只检索你当前有成员资格的社区；私密社区、待更正停展中的旧文、其他社区讨论都不会出现在结果里。
+        你已屏蔽成员的帖子与回复（含其搜索摘要）由服务端直接排除，不会把其正文发来后再在前端隐藏。
       </div>
       <div className="row">
         <input value={keyword} onChange={(e) => setKeyword(e.target.value)}

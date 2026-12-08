@@ -36,6 +36,28 @@ export interface MemberRow {
   decided_day: number | null
   decision_reason: string | null
   is_owner: boolean
+  blocked_by_me?: boolean
+}
+
+export interface UserBlock {
+  id: number
+  created_day: number
+  blocked_user: User
+}
+
+export interface BlockList {
+  projection_contract: string
+  blocks: UserBlock[]
+}
+
+export interface UnreadSummary {
+  unread_total: number
+  unread_visible: number
+  unread_hidden_blocked: number
+  unread_hidden_access: number
+  unread_hidden_gone: number
+  projection_contract: string
+  reason: string | null
 }
 
 export interface Version {
@@ -105,7 +127,7 @@ export interface ShareView {
   own_approved_version: number | null
   current_commit_version: number | null
   pending_version_no: number | null
-  display_mode: 'hidden' | 'full' | 'error_notice' | 'readonly_snapshot'
+  display_mode: 'hidden' | 'full' | 'error_notice' | 'readonly_snapshot' | 'blocked_author'
   title: string | null
   body: string | null
   error_notice: ErrorNotice | null
@@ -113,6 +135,10 @@ export interface ShareView {
   approved_version?: number
   post: { id: number; author: User; is_mine: boolean; source_status: string }
   day: number
+  projection_contract?: string
+  blocked_user_ids?: number[]
+  post_author_blocked?: boolean
+  blocked_author_placeholder?: string | null
 }
 
 export interface QuoteView {
@@ -120,7 +146,10 @@ export interface QuoteView {
   source_community_id: number
   source_community_name: string
   source_community_is_private: boolean
+  source_author_id?: number | null
   has_access: boolean
+  content_visible?: boolean
+  blocked_by_viewer?: boolean
   body: string | null
   source_status: string
   hint: string | null
@@ -130,6 +159,8 @@ export interface Reply {
   id: number
   share_id: number
   community_id: number
+  parent_id: number | null
+  depth: number
   author: User
   body: string | null
   created_day: number
@@ -138,6 +169,9 @@ export interface Reply {
   reason: string | null
   is_mine: boolean
   quote: QuoteView | null
+  node_kind: 'reply' | 'blocked_placeholder'
+  hidden: boolean
+  placeholder_text: string | null
 }
 
 export interface ReviewItem {
@@ -172,6 +206,7 @@ export interface Report {
   mod_note: string | null
   reporter?: User
   handled_by?: User | null
+  target_view?: ReportTargetView | null
 }
 
 export interface Notification {
@@ -183,6 +218,29 @@ export interface Notification {
   ref_id: number | null
   created_day: number
   is_read: boolean
+  content_available?: boolean
+  unavailable_reason?: string | null
+  share_id?: number | null
+}
+
+export interface ReportTargetView {
+  target_type: 'share' | 'reply'
+  target_id: number
+  missing?: boolean
+  share_id?: number
+  community_id?: number
+  status?: string
+  created_day?: number
+  status_day?: number | null
+  reason?: string | null
+  author_id?: number | null
+  author_name?: string | null
+  author?: User
+  body?: string | null
+  title?: string | null
+  version_no?: number | null
+  post_id?: number
+  duty_note?: string
 }
 
 export interface SearchHit {

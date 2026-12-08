@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useAsync, useAuth, useRouter, useToast, statusBadge } from '../state'
+import { useAsync, useAuth, useRouter, useToast, statusBadge, useBlocks } from '../state'
 import { endpoints } from '../api'
 import type { Community, MemberRow, ReviewItem, Report, AuditEvent, ShareView } from '../types'
 import NewPostForm from '../components/NewPostForm'
@@ -108,9 +108,24 @@ function MembersTab({ c, members, loading, isMod, reload }: {
   c: Community; members: MemberRow[]; loading: boolean; isMod: boolean; reload: () => void
 }) {
   const toast = useToast()
+  const { user } = useAuth()
+  const blocks = useBlocks()
   const [reason, setReason] = useState('')
   const act = async (fn: () => Promise<unknown>, ok: string) => {
     try { await fn(); toast(ok); reload() } catch (e) { toast((e as Error).message, 'err') }
+  }
+  const toggleBlock = async (m: MemberRow) => {
+    try {
+      if (m.blocked_by_me || blocks.isBlocked(m.user.id)) {
+        await blocks.unblock(m.user.id)
+        toast(`已解除对「${m.user.display_name}」的屏蔽`)
+      } else {
+        if (!window.confirm(`屏蔽成员「${m.user.display_name}」？仅影响你本人的阅读投影与提醒，不改变其社区资格，也不会通知对方。`)) return
+        await blocks.block(m.user.id)
+        toast(`已屏蔽「${m.user.display_name}」`)
+      }
+      reload()
+    } catch (e) { toast((e as Error).message, 'err') }
   }
   if (loading) return <p className="muted">加载中…</p>
   const pending = members.filter((m) => m.status === 'pending')
@@ -142,7 +157,7 @@ function MembersTab({ c, members, loading, isMod, reload }: {
       )}
       <h3>全部成员记录</h3>
       <table>
-        <thead><tr><th>用户</th><th>状态</th><th>角色</th><th>决定日/理由</th><th>版务操作</th></tr></thead>
+        <thead><tr><th>用户</th><th>状态</th><th>角色</th><th>决定日/理由</th><th>我的屏蔽</th><th>版务操作</th></tr></thead>
         <tbody>
           {members.map((m) => (
             <tr key={m.membership_id}>
@@ -151,6 +166,15 @@ function MembersTab({ c, members, loading, isMod, reload }: {
               <td>{m.is_owner ? '社区主' : m.role === 'moderator' ? '审核员' : '普通成员'}</td>
               <td className="small-text">{m.decided_day ? `第${m.decided_day}日` : '—'}
                 {m.decision_reason ? `：${m.decision_reason}` : ''}</td>
+              <td>
+                {m.user.id === user?.id ? <span className="muted small-text">本人</span> : (
+                  (m.blocked_by_me || blocks.isBlocked(m.user.id)) ? (
+                    <button className="small" onClick={() => void toggleBlock(m)}>解除屏蔽</button>
+                  ) : (
+                    <button className="small" onClick={() => void toggleBlock(m)}>屏蔽此人</button>
+                  )
+                )}
+              </td>
               <td>
                 {isMod && !m.is_owner && m.status === 'approved' && (
                   <div className="row">
@@ -176,7 +200,8 @@ function MembersTab({ c, members, loading, isMod, reload }: {
         </tbody>
       </table>
       <p className="muted small-text" style={{ marginTop: 10 }}>
-        提示：撤资格只影响本社区，其在其他社区的资格与内容不变；本区其帖将停用并保留讨论占位。
+        提示：个人屏蔽是你自己的阅读边界，不改变成员资格、不删除内容、不向对方公开；
+        撤资格是版务治理，只影响本社区，其帖将停用并保留讨论占位，其回复依法保留。
       </p>
     </>
   )

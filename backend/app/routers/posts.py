@@ -38,6 +38,11 @@ def get_post(post_id: int, db: Session = Depends(get_db),
         if not data["shares"]:
             raise HTTPException(status_code=403, detail="你无权查看该共享稿的任何分区分享")
         data["versions"] = None  # 版本全文只对作者与具体分区视图开放
+        # 个人屏蔽主帖作者：跨稿详情里的标题同样在服务端移除（正文本就不对非作者开放）
+        if post.author_id in svc.blocked_user_ids(db, user.id):
+            data["title"] = None
+            data["blocked_author_projection"] = (
+                "你已屏蔽该稿作者，标题已按个人屏蔽隐藏；分区讨论树仍按无正文占位契约投影。")
     return data
 
 

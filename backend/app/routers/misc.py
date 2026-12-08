@@ -25,7 +25,14 @@ def list_notifications(db: Session = Depends(get_db),
     rows = db.scalars(select(m.Notification).where(
         m.Notification.user_id == user.id
     ).order_by(m.Notification.id.desc()).limit(200)).all()
-    return [notification_out(n) for n in rows]
+    return [notification_out(n, svc.notification_availability(db, n, user)) for n in rows]
+
+
+@router.get("/notifications/unread-summary")
+def notifications_unread_summary(db: Session = Depends(get_db),
+                                   user: m.User = Depends(get_current_user)):
+    """未读数口径：只统计当前能取得的未读正文；不可得分类计数并附原因。"""
+    return svc.unread_summary(db, user)
 
 
 @router.post("/notifications/{notification_id}/read")

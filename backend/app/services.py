@@ -20,6 +20,13 @@ class DomainError(Exception):
         self.status = status
 
 
+# 本系统唯一贯穿全部读取路径的个人屏蔽阅读契约：无正文占位（placeholder）。
+# 被屏蔽作者的节点保留无正文占位（树位置/回复关系不丢），但其正文、其引用快照、
+# 搜索摘要一律不在服务端下发；未屏蔽者（含被屏蔽节点分支下 C/E 等合法后续）
+# 的自写正文照常投影。不提供第二种投影模式，也不按请求切换。
+READING_CONTRACT = "placeholder"
+
+
 # ---------- 逻辑日历 ----------
 def current_day(db: Session) -> int:
     state = db.get(m.AppState, 1)
@@ -119,6 +126,55 @@ def accessible_community_ids(db: Session, user_id: int) -> set[int]:
     owned = db.scalars(select(m.Community.id).where(m.Community.owner_id == user_id)).all()
     ids.update(owned)
     return ids
+
+
+# ---------- 个人屏蔽（私人阅读边界；不进入任何版务/他人视图） ----------
+def blocked_user_ids(db: Session, user_id: int) -> set[int]:
+    """当前读者的屏蔽名单。所有读取投影都以这里的实时结果为准。"""
+    return set(db.scalars(
+        select(m.UserBlock.blocked_user_id).where(m.UserBlock.user_id == user_id)
+    ).all())
+
+
+def block_user(db: Session, viewer: m.User, target_id: int, day: int) -> m.UserBlock:
+    target = db.get(m.User, target_id)
+    if target is None:
+        raise DomainError("要屏蔽的用户不存在", "not_found", 404)
+    if target_id == viewer.id:
+        raise DomainError("不能屏蔽自己", "invalid_block", 400)
+    existing = db.scalar(select(m.UserBlock).where(
+        m.UserBlock.user_id == viewer.id,
+        m.UserBlock.blocked_user_id == target_id,
+    ))
+    if existing is not None:
+        return existing  # 幂等：重复屏蔽不报错、不产生重复行
+    row = m.UserBlock(user_id=viewer.id, blocked_user_id=target_id, created_day=day)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def unblock_user(db: Session, viewer: m.User, target_id: int) -> bool:
+    """解除屏蔽只删除私人关系行。
+
+    不通知被屏蔽者、不写可被他人看到的审计、不改动任何帖子/回复/资格状态；
+    之后的读取按当前成员资格与内容状态实时重建可读范围。
+    """
+    row = db.scalar(select(m.UserBlock).where(
+        m.UserBlock.user_id == viewer.id,
+        m.UserBlock.blocked_user_id == target_id,
+    ))
+    if row is None:
+        return False
+    db.delete(row)
+    db.flush()
+    return True
+
+
+def list_user_blocks(db: Session, viewer: m.User) -> list[m.UserBlock]:
+    return list(db.scalars(select(m.UserBlock).where(
+        m.UserBlock.user_id == viewer.id
+    ).order_by(m.UserBlock.id.desc())).all())
 
 
 # ---------- 成员申请与批准 ----------
@@ -517,6 +573,40 @@ def latest_pending_item(db: Session, share: m.Share) -> m.ReviewItem | None:
 
 def share_view(db: Session, share: m.Share, viewer: m.User, day: int,
                record_read: bool = True) -> dict:
+    """某读者在某社区看到的分享视图；先做既有成员资格/治理投影，再叠个人屏蔽。"""
+    view = _share_view_inner(db, share, viewer, day, record_read=record_read)
+    _apply_share_block_projection(db, view, share, viewer)
+    return view
+
+
+def _apply_share_block_projection(db: Session, view: dict, share: m.Share,
+                                  viewer: m.User) -> None:
+    """屏蔽主帖作者时：主帖标题/正文在服务端移除，改为无正文占位。
+
+    社区资格、待更正、撤回/停用/源删等治理状态优先且保持原样；个人解除屏蔽
+    后由 share_view 重新按当前状态组装，不会恢复已被社区正式下架的内容。
+    """
+    blocked = blocked_user_ids(db, viewer.id)
+    post = db.get(m.Post, share.post_id)
+    author_blocked = post is not None and post.author_id in blocked
+    view["projection_contract"] = READING_CONTRACT
+    view["blocked_user_ids"] = sorted(blocked)
+    view["post_author_blocked"] = author_blocked
+    if author_blocked and view.get("body"):
+        author = db.get(m.User, post.author_id)
+        name = author.display_name if author else f"用户#{post.author_id}"
+        view["title"] = None
+        view["body"] = None
+        view["display_mode"] = "blocked_author"
+        view["blocked_author_placeholder"] = (
+            f"你已屏蔽该帖作者「{name}」：主帖标题与正文已按你的个人屏蔽在服务端移除；"
+            f"讨论树采用无正文占位契约——被屏蔽作者的回复只保留占位节点，"
+            f"其他成员（含其分支下合法后续）的自写内容仍正常可读。"
+        )
+
+
+def _share_view_inner(db: Session, share: m.Share, viewer: m.User, day: int,
+                      record_read: bool = True) -> dict:
     """组装某读者在某社区看到的分享视图；所有可见性在此实时判定。
 
     ACTIVE 分享展示“对外当前承诺”版本：全部在区社区已批准版本的最小者，
@@ -596,7 +686,10 @@ def share_view(db: Session, share: m.Share, viewer: m.User, day: int,
             view["body"] = shown.body
         if record_read:
             ms = get_membership(db, community.id, viewer.id)
-            if ms and ms.status == m.MEMBERSHIP_APPROVED and ms.role == m.ROLE_MEMBER:
+            # 主帖作者被本人屏蔽时正文未实际交付，不登记为“读到该版本”
+            author_blocked = post.author_id in blocked_user_ids(db, viewer.id)
+            if (ms and ms.status == m.MEMBERSHIP_APPROVED and ms.role == m.ROLE_MEMBER
+                    and not author_blocked):
                 _record_read(db, viewer.id, share.id, shown.id, day)
     return view
 
@@ -705,31 +798,145 @@ def create_reply(db: Session, author: m.User, share: m.Share, body: str, day: in
             snapshot_body=source.body, snapshot_author_id=source.author_id,
             created_day=day,
         ))
+        # 同一分享内的“回复某条回复”同时构成讨论树父边；跨分享/跨社区引用只留引用
+        if source.share_id == share.id:
+            reply.parent_reply_id = source.id
         audit(db, day, "reply.quote", author.id, community.id,
               share_id=share.id,
               details={"source_reply_id": source.id, "source_community_id": source.community_id})
     audit(db, day, "reply.create", author.id, community.id, share_id=share.id)
+    _notify_reply_targets(db, reply, share, community, day)
     return reply
 
 
-def quote_view(db: Session, quote: m.ReplyQuote, viewer: m.User) -> dict:
-    """读取时按读者对来源社区的当前权限决定是否给出正文。"""
+def _notify_reply_targets(db: Session, reply: m.Reply, share: m.Share,
+                          community: m.Community, day: int) -> None:
+    """回复提醒只发给主帖作者与同树父回复作者。
+
+    接收者若已屏蔽回复作者，提醒在生成侧直接抑制——个人屏蔽后不再生成
+    来自被屏蔽者的新回复提醒；历史通知仍保留并在读取时做投影说明。
+    """
+    post = db.get(m.Post, share.post_id)
+    targets: dict[int, str] = {}
+    if post is not None and post.author_id != reply.author_id:
+        targets[post.author_id] = "post"
+    if reply.parent_reply_id is not None:
+        parent = db.get(m.Reply, reply.parent_reply_id)
+        if parent is not None and parent.author_id != reply.author_id:
+            targets[parent.author_id] = "reply"
+    author = db.get(m.User, reply.author_id)
+    for tid, kind in targets.items():
+        if reply.author_id in blocked_user_ids(db, tid):
+            continue
+        if kind == "reply":
+            text = (f"{author.display_name} 在「{community.name}」的讨论中回复了你的回复"
+                    f"（第{day}日）；打开后按你的个人阅读投影显示。")
+        else:
+            title = post.title if post else "共享稿"
+            text = (f"{author.display_name} 在「{community.name}」的《{title}》讨论中回复了你"
+                    f"（第{day}日）。")
+        notify(db, tid, "reply_new", text, day, community.id, "reply", reply.id)
+
+
+def edit_reply(db: Session, actor: m.User, reply: m.Reply, body: str, day: int,
+               source_reply_id: int | None = None) -> m.Reply:
+    """作者编辑本人回复正文；可选改挂引用来源并重新冻结引用快照。
+
+    编辑不改变回复 id、树位置与逻辑日；任何读取方仍按其当前屏蔽/资格/治理
+    状态获得投影，被屏蔽来源的引用原文不会因编辑而重新泄露。
+    """
+    if reply.author_id != actor.id:
+        raise DomainError("只能编辑本人的回复", "forbidden", 403)
+    if reply.status != m.REPLY_ACTIVE:
+        raise DomainError("已撤回或被版务移除的回复不能编辑")
+    if not body.strip():
+        raise DomainError("回复内容不能为空")
+    reply.body = body.strip()
+    if source_reply_id is not None:
+        source = db.get(m.Reply, source_reply_id)
+        if source is None:
+            raise DomainError("被引用回复不存在", "not_found", 404)
+        source_community = db.get(m.Community, source.community_id)
+        if not can_view_community(db, source_community, actor.id):
+            raise DomainError("你无权访问来源社区，不能引用该区回复", "forbidden", 403)
+        quote = db.scalar(select(m.ReplyQuote).where(m.ReplyQuote.reply_id == reply.id))
+        if quote is None:
+            db.add(m.ReplyQuote(
+                reply_id=reply.id, source_reply_id=source.id,
+                source_community_id=source.community_id,
+                snapshot_body=source.body, snapshot_author_id=source.author_id,
+                created_day=day))
+        else:
+            quote.source_reply_id = source.id
+            quote.source_community_id = source.community_id
+            quote.snapshot_body = source.body
+            quote.snapshot_author_id = source.author_id
+            quote.created_day = day
+        if source.share_id == reply.share_id:
+            reply.parent_reply_id = source.id
+    audit(db, day, "reply.edit", actor.id, reply.community_id, share_id=reply.share_id,
+          details={"reply_id": reply.id, "source_reply_id": source_reply_id})
+    return reply
+
+
+def reply_tree_depths(rows: list[m.Reply]) -> dict[int, int]:
+    """按 parent_reply_id 计算树深度（根为 0）；断链/环按根处理，保证可渲染。"""
+    by_id = {r.id: r for r in rows}
+    depths: dict[int, int] = {}
+
+    def depth_of(r: m.Reply, stack: set[int]) -> int:
+        if r.id in depths:
+            return depths[r.id]
+        pid = r.parent_reply_id
+        if pid is None or pid not in by_id or r.id in stack:
+            depths[r.id] = 0
+        else:
+            stack.add(r.id)
+            depths[r.id] = depth_of(by_id[pid], stack) + 1
+            stack.discard(r.id)
+        return depths[r.id]
+
+    for r in rows:
+        depth_of(r, set())
+    return depths
+
+
+def quote_view(db: Session, quote: m.ReplyQuote, viewer: m.User,
+               blocked_ids: set[int] | None = None) -> dict:
+    """读取时按读者对来源社区的当前权限、以及个人屏蔽决定是否给正文。
+
+    被屏蔽作者的引用快照一律不给正文，返回不可展开占位（blocked_by_viewer=True）；
+    不会用其他内容或系统注释反向拼出被屏蔽原文。
+    """
     source = db.get(m.Reply, quote.source_reply_id)
     source_community = db.get(m.Community, quote.source_community_id)
+    if blocked_ids is None:
+        blocked_ids = blocked_user_ids(db, viewer.id)
+    source_author_id = quote.snapshot_author_id or (source.author_id if source else None)
     base = {
         "source_reply_id": quote.source_reply_id,
-        "source_community_id": source_community.id,
-        "source_community_name": source_community.name,
-        "source_community_is_private": source_community.is_private,
+        "source_community_id": source_community.id if source_community else quote.source_community_id,
+        "source_community_name": source_community.name if source_community else None,
+        "source_community_is_private": source_community.is_private if source_community else False,
+        "source_author_id": source_author_id,
         "has_access": False,
+        "content_visible": False,
+        "blocked_by_viewer": False,
         "body": None,
         "source_status": source.status if source else "missing",
         "hint": None,
     }
-    if not can_view_community(db, source_community, viewer.id):
+    if source_community is None or not can_view_community(db, source_community, viewer.id):
         base["hint"] = "来源位于你无权访问的社区，按规则不提供正文，仅提示存在该引用。"
         return base
     base["has_access"] = True
+    if source_author_id is not None and source_author_id in blocked_ids:
+        author = db.get(m.User, source_author_id)
+        name = author.display_name if author else f"用户#{source_author_id}"
+        base["blocked_by_viewer"] = True
+        base["hint"] = (f"该引用来自你已屏蔽的成员「{name}」，引用原文已按你的个人屏蔽隐藏，"
+                        f"此处为不可展开占位。")
+        return base
     if source is None:
         base["hint"] = "来源回复已不存在。"
     elif source.status == m.REPLY_WITHDRAWN:
@@ -737,6 +944,7 @@ def quote_view(db: Session, quote: m.ReplyQuote, viewer: m.User) -> dict:
     elif source.status == m.REPLY_REMOVED:
         base["hint"] = f"来源回复已于第{source.status_day}日被版务移除（{source.reason or '无附理由'}）。"
     else:
+        base["content_visible"] = True
         base["body"] = quote.snapshot_body
     return base
 
@@ -841,12 +1049,13 @@ def _target_author_id(db: Session, report: m.Report) -> int | None:
     return db.get(m.Post, sh.post_id).author_id
 
 
-# ---------- 全文搜索（严格按成员资格分区，绝不跨社区泄露） ----------
+# ---------- 全文搜索（严格按成员资格分区，绝不跨社区泄露；个人屏蔽实时投影） ----------
 def search(db: Session, viewer: m.User, keyword: str) -> list[dict]:
     kw = f"%{keyword.strip()}%"
     if not keyword.strip():
         return []
     accessible = accessible_community_ids(db, viewer.id)
+    blocked = blocked_user_ids(db, viewer.id)
     day = current_day(db)
     results: list[dict] = []
     shares = db.scalars(select(m.Share).where(
@@ -860,7 +1069,13 @@ def search(db: Session, viewer: m.User, keyword: str) -> list[dict]:
             # 旧文已知错误下架中：帖子与本区讨论都不再作为可检索的现行指引
             notice_share_ids.add(sh.id)
             continue
+        if view["display_mode"] == "blocked_author":
+            # 主帖作者被个人屏蔽：标题/正文已投影移除，不产生任何摘要命中
+            continue
         if view["display_mode"] == "full":
+            post = db.get(m.Post, sh.post_id)
+            if post is not None and post.author_id in blocked:
+                continue
             if keyword.strip().lower() in (view["title"] or "").lower() \
                     or keyword.strip().lower() in (view["body"] or "").lower():
                 results.append({
@@ -877,6 +1092,9 @@ def search(db: Session, viewer: m.User, keyword: str) -> list[dict]:
         or_(m.Reply.body.like(kw)),
     )).all()
     for r in replies:
+        if r.author_id in blocked:
+            # 被屏蔽作者的回复不进入结果、不生成摘要（服务端不把其正文装进搜索响应）
+            continue
         community = db.get(m.Community, r.community_id)
         results.append({
             "kind": "reply", "community_id": r.community_id,
@@ -886,6 +1104,120 @@ def search(db: Session, viewer: m.User, keyword: str) -> list[dict]:
             "snippet": _snippet(r.body, keyword),
         })
     return results
+
+
+# ---------- 通知的个人投影与未读统计 ----------
+def notification_availability(db: Session, n: m.Notification,
+                               user: m.User) -> dict:
+    """判定一条通知所指内容当前对该读者是否可取。
+
+    只有回复提醒携带具体回复正文引用，需要按个人屏蔽/社区资格/治理状态投影；
+    其余流程通知本身不含他人正文，默认可取（版务类通知走岗位视图，不被个人屏蔽扣减）。
+    """
+    if n.ref_type != "reply" or not n.ref_id:
+        return {"available": True, "reason": None, "share_id": None}
+    r = db.get(m.Reply, n.ref_id)
+    if r is None:
+        return {"available": False, "reason": "通知指向的回复已不存在。", "share_id": None}
+    if r.author_id in blocked_user_ids(db, user.id):
+        return {"available": False,
+                "reason": "该提醒来自你已屏蔽的成员，其回复正文已按个人屏蔽隐藏。",
+                "share_id": r.share_id}
+    community = db.get(m.Community, r.community_id)
+    if community is None or not can_view_community(db, community, user.id):
+        return {"available": False, "reason": "你已不再具备该社区访问资格，相关内容当前不可见。",
+                "share_id": r.share_id}
+    if r.status == m.REPLY_REMOVED:
+        return {"available": False,
+                "reason": f"该回复已于第{r.status_day}日被版务移除（{r.reason or '无附理由'}）。",
+                "share_id": r.share_id}
+    if r.status == m.REPLY_WITHDRAWN:
+        return {"available": False,
+                "reason": f"该回复已于第{r.status_day}日由作者撤回。",
+                "share_id": r.share_id}
+    return {"available": True, "reason": None, "share_id": r.share_id}
+
+
+def unread_summary(db: Session, user: m.User) -> dict:
+    """未读数只统计当前能取得的未读内容；不可得部分分类计数并给出原因。"""
+    rows = db.scalars(select(m.Notification).where(
+        m.Notification.user_id == user.id,
+        m.Notification.is_read == False,  # noqa: E712
+    )).all()
+    visible = blocked_n = access_n = gone_n = 0
+    for n in rows:
+        avail = notification_availability(db, n, user)
+        if avail["available"]:
+            visible += 1
+            continue
+        reason = avail["reason"] or ""
+        if "屏蔽" in reason:
+            blocked_n += 1
+        elif "资格" in reason:
+            access_n += 1
+        else:
+            gone_n += 1
+    hidden = blocked_n + access_n + gone_n
+    reason = None
+    if hidden:
+        parts = []
+        if blocked_n:
+            parts.append(f"{blocked_n} 条来自你已屏蔽的成员")
+        if access_n:
+            parts.append(f"{access_n} 条因社区资格变动不可读")
+        if gone_n:
+            parts.append(f"{gone_n} 条因撤回/版务下架/删除不可读")
+        reason = ("未读数只计当前可取的未读正文；另有 " + "、".join(parts)
+                  + " 的提醒按阅读投影不可打开，并非计数错误。")
+    return {
+        "unread_total": len(rows),
+        "unread_visible": visible,
+        "unread_hidden_blocked": blocked_n,
+        "unread_hidden_access": access_n,
+        "unread_hidden_gone": gone_n,
+        "projection_contract": READING_CONTRACT,
+        "reason": reason,
+    }
+
+
+# ---------- 版务工作视图：岗位授权看必要原文，不应用个人屏蔽 ----------
+def report_target_view(db: Session, rp: m.Report) -> dict | None:
+    """举报对象的必要原文，仅供在岗版务处理举报时使用。
+
+    这是治理通道而非个人阅读投影：处理者即使个人屏蔽了作者，也必须能看到
+    被举报原文并办结未办举报；个人屏蔽不能成为逃避审核责任的通道。
+    """
+    if rp.target_type == "reply":
+        r = db.get(m.Reply, rp.target_id)
+        if r is None:
+            return {"target_type": "reply", "target_id": rp.target_id, "missing": True}
+        author = db.get(m.User, r.author_id)
+        return {
+            "target_type": "reply", "target_id": r.id, "share_id": r.share_id,
+            "community_id": r.community_id, "status": r.status,
+            "created_day": r.created_day, "status_day": r.status_day, "reason": r.reason,
+            "author_id": r.author_id,
+            "author_name": author.display_name if author else None,
+            "body": r.body,
+            "duty_note": "版务岗位视图：必要原文按授权提供，不受处理者个人屏蔽影响。",
+        }
+    sh = db.get(m.Share, rp.target_id)
+    if sh is None:
+        return {"target_type": "share", "target_id": rp.target_id, "missing": True}
+    post = db.get(m.Post, sh.post_id)
+    av = approved_version(db, sh)
+    author = db.get(m.User, post.author_id) if post else None
+    return {
+        "target_type": "share", "target_id": sh.id, "share_id": sh.id,
+        "community_id": sh.community_id, "status": sh.status,
+        "post_id": sh.post_id,
+        "author_id": post.author_id if post else None,
+        "author_name": author.display_name if author else None,
+        "title": av.title if av else (post.title if post else None),
+        "body": av.body if av else None,
+        "version_no": av.version_no if av else None,
+        "duty_note": "版务岗位视图：必要原文按授权提供，不受处理者个人屏蔽影响。",
+    }
 
 
 def _snippet(text: str, keyword: str, radius: int = 24) -> str:

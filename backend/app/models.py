@@ -170,12 +170,19 @@ class ReviewItem(Base):
 
 
 class Reply(Base):
-    """分区讨论回复，只在所属社区可见。"""
+    """分区讨论回复，只在所属社区可见。
+
+    parent_reply_id 是讨论树的“回复哪条回复”边：同一分享内的回复形成树；
+    跨社区引用只落 ReplyQuote，不构成本区树边。个人屏蔽的阅读投影在读取时
+    实时计算，绝不修改或删除本模型中的任何正文。
+    """
     __tablename__ = "replies"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     share_id: Mapped[int] = mapped_column(ForeignKey("shares.id"), index=True)
     community_id: Mapped[int] = mapped_column(ForeignKey("communities.id"), index=True)
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    parent_reply_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("replies.id"), nullable=True, index=True)
     body: Mapped[str] = mapped_column(Text)
     created_day: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), default=REPLY_ACTIVE, index=True)
@@ -186,6 +193,21 @@ class Reply(Base):
         back_populates="reply", uselist=False, cascade="all, delete-orphan",
         foreign_keys="ReplyQuote.reply_id",
     )
+
+
+class UserBlock(Base):
+    """个人屏蔽关系：blocker 屏蔽 blocked_user。
+
+    纯私人阅读边界：只影响 blocker 本人新请求的内容投影与提醒生成，
+    不删除任何帖子/回复、不改变被屏蔽者的社区资格、不向被屏蔽者或
+    任何版务视图披露该关系；解除即删行，不发任何通知。
+    """
+    __tablename__ = "user_blocks"
+    __table_args__ = (UniqueConstraint("user_id", "blocked_user_id", name="uq_user_block"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    blocked_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    created_day: Mapped[int] = mapped_column(Integer)
 
 
 class ReplyQuote(Base):

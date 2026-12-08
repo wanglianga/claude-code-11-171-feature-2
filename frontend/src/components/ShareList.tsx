@@ -19,11 +19,14 @@ export default function ShareList({ shares, loading, error, onOpen, reload }: {
         <div key={s.share_id} className="card">
           <div className="row">
             <a onClick={() => onOpen(s.share_id)}>
-              {s.title ?? `分享 #${s.share_id}`}
+              {s.display_mode === 'blocked_author'
+                ? `已屏蔽作者的主帖 #${s.share_id}（正文已隐藏）`
+                : (s.title ?? `分享 #${s.share_id}`)}
             </a>
             <span className={`badge ${statusBadge(s.status).cls}`}>{statusBadge(s.status).text}</span>
             {s.display_mode === 'error_notice' && <span className="badge amber">待更正·错文停展</span>}
             {s.display_mode === 'readonly_snapshot' && <span className="badge blue">只读快照</span>}
+            {s.display_mode === 'blocked_author' && <span className="badge gray">个人屏蔽占位</span>}
             {s.community_is_private && <span className="badge purple">私密</span>}
           </div>
           <p className="small-text muted">
@@ -32,6 +35,9 @@ export default function ShareList({ shares, loading, error, onOpen, reload }: {
             待审版本：{s.pending_version_no ? `v${s.pending_version_no}` : '无'}
           </p>
           {s.placeholder && <p className="small-text" style={{ color: 'var(--warn)' }}>{s.placeholder}</p>}
+          {s.blocked_author_placeholder && (
+            <p className="small-text blocked-text">🔇 {s.blocked_author_placeholder}</p>
+          )}
           {s.error_notice && (
             <div className="notice error-notice">
               第{s.error_notice.marked_day}日标记待更正：{s.error_notice.text}

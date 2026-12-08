@@ -130,6 +130,7 @@ def list_members(community_id: int, db: Session = Depends(get_db),
     rows = db.scalars(select(m.Membership).where(
         m.Membership.community_id == community_id
     ).order_by(m.Membership.id)).all()
+    blocked = svc.blocked_user_ids(db, user.id)
     out = []
     for ms in rows:
         u = db.get(m.User, ms.user_id)
@@ -138,6 +139,7 @@ def list_members(community_id: int, db: Session = Depends(get_db),
             "status": ms.status, "applied_day": ms.applied_day,
             "decided_day": ms.decided_day, "decision_reason": ms.decision_reason,
             "is_owner": c.owner_id == u.id,
+            "blocked_by_me": u.id in blocked,
         })
     return out
 
